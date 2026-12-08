@@ -1,8 +1,6 @@
 const crypto = require('crypto');
-const fs = require('fs');
-const path = require('path');
 const repo = require('./riskRegister.repository');
-const { UPLOAD_ROOT } = require('../uploads/upload.middleware');
+const documentStorage = require('../uploads/documentStorage');
 const ApiError = require('../../utils/ApiError');
 const { STATUS, EDITABLE_STATUS, FOLLOW_UP_STATUS, FOLLOW_UP_DONE } = require('../../config/status');
 const { calcScore, getLevelByScore } = require('../../utils/riskLevel');
@@ -626,6 +624,10 @@ const uploadDocuments = async (id, itemId, files, req) => {
   if (!files || !files.length) throw ApiError.badRequest('Tidak ada dokumen yang diunggah');
   const note = typeof req.body?.note === 'string' ? req.body.note.trim() : '';
 
+  // Unggah ke object storage (Vercel Blob) lebih dulu; metadata disimpan ke DB di transaksi.
+  const persisted = await documentStorage.persistFiles(id, files);
+
+  let committed = false;
   try {
     await withTransaction(async (conn) => {
       const nested = await repo.findNested(id, conn);
@@ -633,11 +635,12 @@ const uploadDocuments = async (id, itemId, files, req) => {
       if (!found) throw ApiError.notFound('Item mitigasi tidak ditemukan');
       assertItemEditable(found.item);
       const existingDocs = found.item.documents || [];
-      if (existingDocs.length + files.length > 5) throw ApiError.badRequest('Maksimal 5 dokumen per item mitigasi');
-      const docs = files.map((f) => ({
+      if (existingDocs.length + persisted.length > 5) throw ApiError.badRequest('Maksimal 5 dokumen per item mitigasi');
+      const docs = persisted.map((f) => ({
         id: f.docId,
         original_name: f.originalname,
-        storage_name: f.filename,
+        storage_name: f.storage_name,
+        storage_url: f.storage_url || null,
         mime_type: f.mimetype,
         size: f.size,
         uploaded_at: new Date().toISOString(),
@@ -649,15 +652,12 @@ const uploadDocuments = async (id, itemId, files, req) => {
       }
       await repo.updateEventMitigationItems(conn, found.event.id, found.items);
     });
-  } catch (err) {
-    files.forEach((f) => {
-      try {
-        fs.unlinkSync(path.join(UPLOAD_ROOT, String(id), f.filename));
-      } catch {
-        /* file sudah terhapus atau gagal dibuat */
-      }
-    });
-    throw err;
+    committed = true;
+  } finally {
+    if (!committed) {
+      // Rollback metadata gagal -> bersihkan objek yang sudah terlanjur diunggah.
+      await documentStorage.removeMany(id, persisted);
+    }
   }
 
   audit({
@@ -688,9 +688,9 @@ const removeDocument = async (id, itemId, docId, req) => {
   });
 
   try {
-    fs.unlinkSync(path.join(UPLOAD_ROOT, String(id), path.basename(removed.storage_name)));
+    if (removed) await documentStorage.removeStored(id, removed);
   } catch {
-    /* file fisik sudah tidak ada */
+    /* objek sudah tidak ada */
   }
 
   audit({
@@ -711,9 +711,8 @@ const getDocumentForDownload = async (id, docId, user) => {
   );
   const doc = collectDocuments(items).find((d) => d.id === docId);
   if (!doc) throw ApiError.notFound('Dokumen tidak ditemukan');
-  const filePath = path.join(UPLOAD_ROOT, String(id), path.basename(doc.storage_name));
-  if (!fs.existsSync(filePath)) throw ApiError.notFound('File dokumen tidak ditemukan di server');
-  return { doc, filePath };
+  const buffer = await documentStorage.readDocument(id, doc);
+  return { doc, buffer };
 };
 
 const pushFollowUpHistory = (item, meta) => {

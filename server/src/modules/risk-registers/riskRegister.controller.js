@@ -63,10 +63,11 @@ exports.removeDocument = asyncHandler(async (req, res) => {
 });
 
 exports.downloadDocument = asyncHandler(async (req, res) => {
-  const { doc, filePath } = await service.getDocumentForDownload(req.params.id, req.params.docId, req.user);
+  const { doc, buffer } = await service.getDocumentForDownload(req.params.id, req.params.docId, req.user);
   res.setHeader('Content-Type', doc.mime_type || 'application/octet-stream');
   res.setHeader('Content-Disposition', `inline; filename="${path.basename(doc.original_name).replace(/"/g, '')}"`);
-  res.sendFile(filePath);
+  res.setHeader('Content-Length', buffer.length);
+  res.send(buffer);
 });
 
 exports.owners = asyncHandler(async (req, res) => {
