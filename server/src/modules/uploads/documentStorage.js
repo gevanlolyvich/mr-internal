@@ -31,8 +31,10 @@ const persistFiles = async (registerId, files) => {
     for (const f of files) {
       if (blobEnabled()) {
         const { put } = blobSdk();
+        // Store dikonfigurasi private: gunakan access 'private' agar upload diterima
+        // dan file tidak dapat diakses publik tanpa autentikasi.
         const blob = await put(f.pathname, f.buffer, {
-          access: 'public',
+          access: 'private',
           contentType: f.mimetype || 'application/octet-stream',
           addRandomSuffix: false,
           token: blobToken(),
@@ -104,19 +106,36 @@ const resolveDocument = (registerId, doc) => {
   throw ApiError.notFound('File dokumen tidak ditemukan di server');
 };
 
-/** Ambil isi dokumen dari Blob (dipakai untuk streaming balik ke client). */
-const fetchBlob = async (url) => {
+/**
+ * Ambil isi dokumen dari Blob private via SDK (authenticated), lalu fallback
+ * ke URL langsung untuk blob publik lama bila ada.
+ */
+const fetchBlob = async (pathnameOrUrl, fallbackUrl) => {
+  // Baca terautentikasi (untuk store private). `get` memakai token server-side,
+  // tidak pernah dikirim ke frontend.
+  try {
+    const { get } = blobSdk();
+    const result = await get(pathnameOrUrl, { access: 'private', token: blobToken() });
+    if (result && result.statusCode === 200 && result.stream) {
+      const arrayBuffer = await new Response(result.stream).arrayBuffer();
+      return Buffer.from(arrayBuffer);
+    }
+  } catch {
+    /* coba fallback URL publik di bawah */
+  }
+
+  // Fallback: blob publik lama yang dapat dibaca langsung via URL.
+  const url = fallbackUrl || pathnameOrUrl;
   const resp = await fetch(url);
   if (!resp.ok) throw ApiError.notFound('File dokumen tidak ditemukan di penyimpanan');
-  const arrayBuffer = await resp.arrayBuffer();
-  return Buffer.from(arrayBuffer);
+  return Buffer.from(await resp.arrayBuffer());
 };
 
 /** Baca isi dokumen dari sumbernya (Blob atau file lokal legacy). */
 const readDocument = async (registerId, doc) => {
   const source = resolveDocument(registerId, doc);
   if (source.kind === 'local') return fs.readFileSync(source.filePath);
-  return fetchBlob(source.url);
+  return fetchBlob(doc.storage_name || source.url, source.url);
 };
 
 module.exports = {
